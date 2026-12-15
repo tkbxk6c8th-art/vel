@@ -1,0 +1,305 @@
+#!/usr/bin/env python3
+"""VELOCITY reader - external memory reader for Roblox on macOS.
+   Run with sudo. No executor, no injection."""
+
+import ctypes, json, platform, struct, subprocess, sys, time
+import urllib.request
+from ctypes import POINTER, byref, c_int, c_uint, c_uint32, c_uint64, c_void_p, create_string_buffer
+
+PORT = 7345
+MAX_DIST = 600.0
+ARCH = "arm64" if platform.machine() in ("arm64", "aarch64") else "x64"
+OFFSET_URL_BASE = f"https://offsets.upio.dev/rbxl/macOS/{ARCH}"
+
+lib = ctypes.CDLL("/usr/lib/libSystem.dylib", use_errno=True)
+lib.mach_task_self.restype = c_uint
+lib.task_for_pid.argtypes = [c_uint, c_int, POINTER(c_uint)]
+lib.task_for_pid.restype = c_int
+lib.mach_vm_read_overwrite.argtypes = [c_uint, c_uint64, c_uint64, c_void_p, POINTER(c_uint64)]
+lib.mach_vm_read_overwrite.restype = c_int
+lib.mach_vm_region.argtypes = [c_uint, POINTER(c_uint64), POINTER(c_uint64), c_int,
+                               c_void_p, POINTER(c_uint32), POINTER(c_uint32)]
+lib.mach_vm_region.restype = c_int
+lib.proc_regionfilename.argtypes = [c_int, c_uint64, c_void_p, c_uint32]
+lib.proc_regionfilename.restype = c_int
+
+TASK = c_uint(0)
+PID = 0
+BASE = 0
+OFF = {}
+
+
+# ───────────── offsets ─────────────
+def fetch_offsets():
+    try:
+        ver = urllib.request.urlopen(OFFSET_URL_BASE + "/latest.txt", timeout=10).read().decode().strip()
+        raw = urllib.request.urlopen(f"{OFFSET_URL_BASE}/{ver}/offsets.json", timeout=10).read()
+        data = json.loads(raw)
+        print(f"[velocity] offsets {data['Roblox Version']} ({ARCH})")
+        with open("offsets_cache.json", "w") as f:
+            json.dump(data, f)
+        return data["Offsets"]
+    except Exception as e:
+        print(f"[velocity] offset fetch failed ({e}), using cache")
+        try:
+            with open("offsets_cache.json") as f:
+                return json.load(f)["Offsets"]
+        except Exception:
+            sys.exit("no offsets available - check your connection")
+
+
+# ───────────── process ─────────────
+def find_pid():
+    out = subprocess.run(["ps", "-axo", "pid=,comm="], capture_output=True, text=True).stdout
+    for line in out.splitlines():
+        parts = line.split(None, 1)
+        if len(parts) == 2 and parts[1].rstrip().endswith("RobloxPlayer"):
+            return int(parts[0])
+    return None
+
+
+def attach(pid):
+    global TASK
+    task = c_uint(0)
+    if lib.task_for_pid(lib.mach_task_self(), pid, byref(task)) != 0:
+        sys.exit("[velocity] task_for_pid failed - run with sudo")
+    TASK = task
+
+
+def module_base(pid):
+    addr = c_uint64(0)
+    while addr.value < 0x7FFF_FFFF_FFFF:
+        size, obj, count = c_uint64(0), c_uint32(0), c_uint32(64)
+        info = create_string_buffer(256)
+        if lib.mach_vm_region(TASK, byref(addr), byref(size), 9, info, byref(count), byref(obj)) != 0:
+            break
+        path = create_string_buffer(1024)
+        if lib.proc_regionfilename(pid, addr.value, path, 1024) > 0:
+            p = path.value.decode(errors="ignore")
+            if p.endswith("RobloxPlayer"):
+                return addr.value
+        addr.value += size.value
+    sys.exit("[velocity] could not locate Roblox module")
+
+
+# ───────────── memory ─────────────
+def read(addr, size):
+    if not addr or addr < 0x1000:
+        return None
+    buf = create_string_buffer(size)
+    out = c_uint64(0)
+    if lib.mach_vm_read_overwrite(TASK, addr, size, ctypes.cast(buf, c_void_p), byref(out)) != 0:
+        return None
+    if out.value != size:
+        return None
+    return buf.raw
+
+
+def u64(addr):
+    b = read(addr, 8)
+    return struct.unpack("<Q", b)[0] if b else 0
+
+
+def f32(addr):
+    b = read(addr, 4)
+    return struct.unpack("<f", b)[0] if b else 0.0
+
+
+def floats(addr, n):
+    b = read(addr, 4 * n)
+    return struct.unpack(f"<{n}f", b) if b else None
+
+
+def string(addr, maxlen=48):
+    p = u64(addr)
+    if not p:
+        return None
+    ln = u64(p + OFF["Misc"]["StringLength"])
+    if not ln or ln > maxlen:
+        return None
+    b = read(p, ln)
+    return b.decode("utf-8", "ignore") if b else None
+
+
+def children(inst):
+    start, end = u64(inst + OFF["Instance"]["ChildrenStart"]), u64(inst + OFF["Instance"]["ChildrenEnd"])
+    if not start or end <= start:
+        return []
+    count = min((end - start) // 8, 4000)
+    raw = read(start, count * 8)
+    if not raw:
+        return []
+    return [p for (p,) in struct.iter_unpack("<Q", raw) if p]
+
+
+def class_name(inst):
+    d = u64(inst + OFF["Instance"]["ClassDescriptor"])
+    return string(d + OFF["Instance"]["ClassName"]) if d else None
+
+
+def find_child(inst, cls=None, name=None):
+    for c in children(inst):
+        if cls and class_name(c) == cls:
+            return c
+        if name and string(c + OFF["Instance"]["Name"]) == name:
+            return c
+    return None
+
+
+# ───────────── projection ─────────────
+def project(p, cam):
+    rx, ry, rz = p[0] - cam["pos"][0], p[1] - cam["pos"][1], p[2] - cam["pos"][2]
+    vx = rx * cam["right"][0] + ry * cam["right"][1] + rz * cam["right"][2]
+    vy = rx * cam["up"][0] + ry * cam["up"][1] + rz * cam["up"][2]
+    vz = rx * cam["back"][0] + ry * cam["back"][1] + rz * cam["back"][2]
+    depth = -vz
+    if depth < 0.25:
+        return None
+    return (cam["vw"] / 2 + vx * cam["focal"] / depth,
+            cam["vh"] / 2 - vy * cam["focal"] / depth)
+
+
+def get_camera(camera):
+    m = floats(camera + OFF["Camera"]["CFrame"], 12)
+    if not m:
+        return None
+    vs = floats(camera + OFF["Camera"]["ViewportSize"], 2)
+    fov = f32(camera + OFF["Camera"]["FieldOfView"])
+    if not vs or vs[0] < 32 or vs[1] < 32 or not (1 < fov < 179):
+        return None
+    import math
+    return {
+        "pos": m[9:12], "right": m[0:3], "up": m[3:6], "back": m[6:9],
+        "vw": vs[0], "vh": vs[1],
+        "focal": (vs[1] / 2) / math.tan(math.radians(fov) / 2),
+    }
+
+
+# ───────────── build frame ─────────────
+def frame():
+    ve = u64(BASE + OFF["VisualEngine"]["Pointer"])
+    if not ve:
+        return None
+    dm = u64(u64(ve + OFF["VisualEngine"]["FakeDataModel"]) + OFF["FakeDataModel"]["RealDataModel"])
+    if not dm:
+        return None
+    ws = u64(dm + OFF["DataModel"]["Workspace"])
+    if not ws:
+        return None
+    cam = u64(ws + OFF["Workspace"]["CurrentCamera"])
+    if not cam:
+        return None
+    c = get_camera(cam)
+    if not c:
+        return None
+
+    players_svc = find_child(dm, cls="Players")
+    if not players_svc:
+        return None
+    local = u64(players_svc + OFF["Player"]["LocalPlayer"])
+    local_team = u64(local + OFF["Player"]["Team"]) if local else 0
+
+    out = []
+    for plr in children(players_svc):
+        if plr == local:
+            continue
+        model = u64(plr + OFF["Player"]["ModelInstance"])
+        if not model:
+            continue
+        hum = find_child(model, cls="Humanoid")
+        root = find_child(model, name="HumanoidRootPart")
+        head = find_child(model, name="Head")
+        if not (hum and root and head):
+            continue
+
+        hp = f32(hum + OFF["Humanoid"]["Health"])
+        maxhp = f32(hum + OFF["Humanoid"]["MaxHealth"])
+        if hp <= 0 or maxhp <= 0:
+            continue
+
+        team = u64(plr + OFF["Player"]["Team"])
+        if team and local_team and team == local_team:
+            continue
+
+        rp = u64(root + OFF["BasePart"]["Primitive"])
+        hpp = u64(head + OFF["BasePart"]["Primitive"])
+        if not rp or not hpp:
+            continue
+        rpos = floats(rp + OFF["Primitive"]["Position"], 3)
+        hpos = floats(hpp + OFF["Primitive"]["Position"], 3)
+        if not rpos or not hpos:
+            continue
+
+        dist = sum((rpos[i] - c["pos"][i]) ** 2 for i in range(3)) ** 0.5
+        if dist > MAX_DIST:
+            continue
+
+        top = project((hpos[0], hpos[1] + 0.6, hpos[2]), c)
+        bot = project((rpos[0], rpos[1] - 3.1, rpos[2]), c)
+        if not top or not bot:
+            continue
+
+        h = abs(bot[1] - top[1])
+        if h < 4:
+            continue
+        name = string(plr + OFF["Instance"]["Name"]) or "?"
+
+        out.append({
+            "n": name, "x": top[0] - h * 0.29, "y": top[1],
+            "w": h * 0.58, "h": h, "hp": min(hp / maxhp, 1.0), "d": dist,
+        })
+
+    return {"vw": int(c["vw"]), "vh": int(c["vh"]), "players": out}
+
+
+def send(payload):
+    try:
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{PORT}/esp",
+            data=json.dumps(payload).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        urllib.request.urlopen(req, timeout=0.25).read()
+    except Exception:
+        pass
+
+
+def main():
+    global PID, BASE
+    OFF.update(fetch_offsets())
+    print("[velocity] waiting for Roblox...")
+    while True:
+        PID = find_pid()
+        if PID:
+            try:
+                attach(PID)
+                BASE = module_base(PID)
+                print(f"[velocity] attached to pid {PID}, base {hex(BASE)}")
+                break
+            except SystemExit:
+                raise
+            except Exception as e:
+                print(f"[velocity] attach failed: {e}")
+        time.sleep(2)
+
+    while True:
+        try:
+            f = frame()
+            if f:
+                send(f)
+        except Exception as e:
+            print(f"[velocity] read error: {e}")
+            try:
+                if not find_pid():
+                    print("[velocity] Roblox closed, waiting...")
+                    time.sleep(3)
+                    main()
+            except Exception:
+                pass
+        time.sleep(1 / 30)
+
+
+if __name__ == "__main__":
+    if not subprocess.run(["id", "-u"], capture_output=True, text=True).stdout.strip() == "0":
+        print("[velocity] tip: run as 'sudo python3 reader.py' - task_for_pid needs root")
+    main()
