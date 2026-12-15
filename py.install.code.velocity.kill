@@ -1,0 +1,3 @@
+cd ~/velocity-esp
+npm install && npm start          # terminal 1, leave running
+sudo python3 reader.py            # terminal 2
